@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import urlsplit, parse_qs, unquote
 
 def run(mutant):
@@ -13,6 +14,10 @@ def run(mutant):
              quota=min(q,max(5,(q+19)//20))) for i,q in enumerate(quantities)}
     history = []
     lock = threading.Lock()
+    # R-0, R-1 and R-2 cover exact rate, excess faults and a small lot.
+    # R-3 is the first pending lot when the verifier sends the competing pair.
+    pair = threading.Barrier(2, timeout=5)
+    participants = 0
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args): pass
         def send(self,status,payload):
@@ -31,9 +36,27 @@ def run(mutant):
                 elif path=="/data": self.send(200,[r for r in rows.values() if all(r[k]==v[0] for k,v in query.items())])
                 else: self.send(404,{})
         def do_POST(self):
+            nonlocal participants
             data=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.headers.get("X-CSRF-Token")!="fixture": return self.send(422,{})
             code=unquote(urlsplit(self.path).path.split("/")[2])
+            with lock:
+                race = rows["R-3"]
+                join = (code == "R-3" and participants < 2 and race["state"] == "pending"
+                        and data.get("version") == race["lock_version"]
+                        and type(data.get("checked")) is int and data["checked"] == race["quota"]
+                        and type(data.get("faults")) is int and data["faults"] in (0, 1))
+                if join:
+                    participants += 1
+            if join:
+                # The peer needs the same state lock. Wait outside it, once per caller.
+                try:
+                    pair.wait()
+                except threading.BrokenBarrierError:
+                    return self.send(503, {"error": "fixture race partner timed out"})
+                # Both handlers are now live. Span a Windows coarse monotonic clock
+                # tick so very fast loopback responses cannot round to zero overlap.
+                time.sleep(0.032)
             with lock:
                 row=rows.get(code)
                 if row is None: return self.send(404,{})
@@ -53,7 +76,12 @@ def run(mutant):
         if check.returncode: print(check.stderr.splitlines()[-1] if check.stderr else "(no stderr)")
         if mutant:
             assert check.returncode != 0 and "audit records" in check.stderr
-        else: assert check.returncode==0
+        else:
+            assert check.returncode == 0
+            assert participants == 2 and not pair.broken
+            overlap, = [line for line in check.stdout.splitlines()
+                        if line.startswith("INFO client request interval overlap:")]
+            print(overlap)
     finally: server.shutdown();server.server_close()
 
 run(None)
